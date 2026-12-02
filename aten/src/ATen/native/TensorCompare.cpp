@@ -28,10 +28,8 @@
 #include <ATen/ops/_functional_assert_scalar_native.h>
 #include <ATen/ops/_make_per_tensor_quantized_tensor.h>
 #include <ATen/ops/_print_native.h>
-#include <ATen/ops/_unique.h>
 #include <ATen/ops/allclose_native.h>
 #include <ATen/ops/aminmax.h>
-#include <ATen/ops/cat.h>
 #include <ATen/ops/clamp.h>
 #include <ATen/ops/clamp_max.h>
 #include <ATen/ops/clamp_max_native.h>
@@ -69,6 +67,7 @@
 #include <ATen/ops/real.h>
 #include <ATen/ops/result_type_native.h>
 #include <ATen/ops/scalar_tensor.h>
+#include <ATen/ops/searchsorted.h>
 #include <ATen/ops/where.h>
 #include <ATen/ops/where_native.h>
 #include <ATen/ops/zeros_like.h>
@@ -618,57 +617,34 @@ void _print(std::string_view s) {
 }
 
 // Sorting-based algorithm for isin(); used when the number of test elements is
-// large.
+// large. Sorts test_elements, then binary-searches each element into it and
+// checks the value it lands on for an exact match.
 static void isin_sorting(
     const Tensor& elements,
     const Tensor& test_elements,
-    bool assume_unique,
     bool invert,
     const Tensor& out) {
-  // 1. Concatenate unique elements with unique test elements in 1D form. If
-  //    assume_unique is true, skip calls to unique().
-  Tensor elements_flat, test_elements_flat, unique_order;
-  if (assume_unique) {
-    elements_flat = elements.ravel();
-    test_elements_flat = test_elements.ravel();
-  } else {
-    std::tie(elements_flat, unique_order) =
-        at::_unique(elements, /*sorted=*/false, /*return_inverse=*/true);
-    std::tie(test_elements_flat, std::ignore) =
-        at::_unique(test_elements, /*sorted=*/false);
+  const auto common_dtype = at::native::result_type(elements, test_elements);
+  Tensor elements_flat = elements.to(common_dtype).ravel();
+  Tensor test_elements_flat = test_elements.to(common_dtype).ravel();
+  // NaNs in the haystack derail searchsorted's binary search, as every
+  // comparison against a NaN is false. Overwrite each with an existing non-NaN
+  // test element, which leaves the set of values unchanged.
+  if (isFloatingType(common_dtype)) {
+    Tensor nan_mask = test_elements_flat.isnan();
+    Tensor replacement_index = nan_mask.to(kByte).argmin();
+    test_elements_flat = at::where(
+        nan_mask,
+        test_elements_flat.index_select(0, replacement_index),
+        test_elements_flat);
   }
-
-  // 2. Stable sort all elements, maintaining order indices to reverse the
-  //    operation. Stable sort is necessary to keep elements before test
-  //    elements within the sorted list.
-  Tensor all_elements =
-      at::cat({std::move(elements_flat), std::move(test_elements_flat)});
-  auto [sorted_elements, sorted_order] = all_elements.sort(
-      /*stable=*/true, /*dim=*/0, /*descending=*/false);
-
-  // 3. Create a mask for locations of adjacent duplicate values within the
-  //    sorted list. Duplicate values are in both elements and test elements.
-  Tensor duplicate_mask =
-      at::empty_like(sorted_elements, TensorOptions(ScalarType::Bool));
-  Tensor sorted_except_first = sorted_elements.slice(0, 1, at::indexing::None);
-  Tensor sorted_except_last = sorted_elements.slice(0, 0, -1);
-  duplicate_mask.slice(0, 0, -1).copy_(
-      invert ? sorted_except_first.ne(sorted_except_last)
-             : sorted_except_first.eq(sorted_except_last));
-  duplicate_mask.index_put_({-1}, invert);
-
-  // 4. Reorder the mask to match the pre-sorted element order.
-  Tensor mask = at::empty_like(duplicate_mask);
-  mask.index_copy_(0, sorted_order, duplicate_mask);
-
-  // 5. Index the mask to match the pre-unique element order. If
-  //    assume_unique is true, just take the first N items of the mask,
-  //    where N is the original number of elements.
-  if (assume_unique) {
-    out.copy_(mask.slice(0, 0, elements.numel()).view_as(out));
-  } else {
-    out.copy_(at::index(mask, {std::optional<Tensor>(unique_order)}));
-  }
+  Tensor sorted_test_elements = std::get<0>(test_elements_flat.sort());
+  Tensor indices = at::searchsorted(sorted_test_elements, elements_flat);
+  indices.clamp_(0, sorted_test_elements.numel() - 1);
+  Tensor candidates = sorted_test_elements.index_select(0, indices);
+  Tensor mask =
+      invert ? candidates.ne(elements_flat) : candidates.eq(elements_flat);
+  out.copy_(mask.view_as(out));
 }
 
 template <typename... Args>
@@ -1049,7 +1025,7 @@ Tensor& clip_(
 TORCH_IMPL_FUNC(isin_Tensor_Tensor_out)
 (const Tensor& elements,
  const Tensor& test_elements,
- bool assume_unique,
+ bool /*assume_unique*/,
  bool invert,
  const Tensor& out) {
   if (elements.numel() == 0) {
@@ -1066,7 +1042,7 @@ TORCH_IMPL_FUNC(isin_Tensor_Tensor_out)
     isin_default_stub(
         elements.device().type(), elements, test_elements, invert, out);
   } else {
-    isin_sorting(elements, test_elements, assume_unique, invert, out);
+    isin_sorting(elements, test_elements, invert, out);
   }
 }
 
