@@ -1032,12 +1032,12 @@ TORCH_IMPL_FUNC(isin_Tensor_Tensor_out)
     return;
   }
 
-  // Heuristic taken from numpy's implementation.
-  // See
-  // https://github.com/numpy/numpy/blob/fb215c76967739268de71aa4bda55dd1b062bc2e/numpy/lib/arraysetops.py#L575
-  if (test_elements.numel() <
-      static_cast<int64_t>(
-          10.0f * std::pow(static_cast<double>(elements.numel()), 0.145))) {
+  // Tuned on NVIDIA and AMD GPUs, see
+  // https://github.com/pytorch/pytorch/pull/193198#issuecomment-7396335896
+  constexpr int64_t kMaxBruteForceNumel = 6000000;
+  const int64_t num_test_elements = test_elements.numel();
+  if (num_test_elements == 1 ||
+      elements.numel() * num_test_elements < kMaxBruteForceNumel) {
     out.fill_(invert);
     isin_default_stub(
         elements.device().type(), elements, test_elements, invert, out);

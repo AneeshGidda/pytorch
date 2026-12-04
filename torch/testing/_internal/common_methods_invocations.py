@@ -7794,10 +7794,10 @@ def sample_inputs_frexp(op_info, device, dtype, requires_grad, **kwargs):
 def sample_inputs_isin(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
     # isin has two paths based on the size of elements and test_elements.
-    # if elements.numel() < 10 * pow(test_elements.numel(), 0.145):
+    # if elements.numel() * test_elements.numel() < 6e6:
     yield SampleInput(make_arg((L,)), args=(make_arg((S,)),))
     # else:
-    yield SampleInput(make_arg((S,)), args=(make_arg((L,)),))
+    yield SampleInput(make_arg((3000,)), args=(make_arg((2500,)),))
 
 def sample_inputs_masked_scatter(op_info, device, dtype, requires_grad, **kwargs):
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
